@@ -1,0 +1,137 @@
+name: Fork Windows build
+
+# Builds the fork's main for Windows x64 (effectcraft.exe + the headless effectcraft-cli.exe) on
+# every push that changes the engine or apps, smoke-tests the CLI on the runner (version, the
+# fork-only commands agents rely on, a headless script, a short CPU render), then publishes a
+# portable zip to the rolling `fork-windows` release that a partner's PC downloads. Unsigned, like
+# upstream's unsigned dry run. Fork-only (upstream ships its own signed release.yml builds).
+#
+# Partner install: download EffectCraft-fork-win-x64.zip from
+# https://github.com/eliasx45/effectcraft/releases/tag/fork-windows and unzip it anywhere.
+# portable.txt inside keeps the app's settings next to the exe (packaging/windows/portable.txt).
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "plan/**"
+      - "evals/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+concurrency:
+  group: fork-windows
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    if: github.repository == 'eliasx45/effectcraft'
+    runs-on: windows-2025
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-windows-x64
+
+      # The same build as packaging/windows/package.ps1 (static CRT, icon/VERSIONINFO required),
+      # without the MSI step (no WiX needed for a portable zip).
+      - name: Build effectcraft + effectcraft-cli
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $flagVar = 'CARGO_TARGET_' + ($env:TARGET.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
+          [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+          $env:EFFECTCRAFT_REQUIRE_WINRES = '1'
+          $env:EFFECTCRAFT_BUILD_SHA = $env:GITHUB_SHA
+          $env:EFFECTCRAFT_BUILD_DATE = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          cargo build --release --locked -p effectcraft -p effectcraft-cli --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage the portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target\$env:TARGET\release"
+          # PE checks as package.ps1: x64 machine; app = GUI subsystem (2), CLI = console (3).
+          function Get-PeHeader([string] $Path) {
+            $bytes = [System.IO.File]::ReadAllBytes($Path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            return @{ Machine = [BitConverter]::ToUInt16($bytes, $pe + 4); Subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C) }
+          }
+          foreach ($check in @(@('effectcraft.exe', 2), @('effectcraft-cli.exe', 3))) {
+            $h = Get-PeHeader (Join-Path $bin $check[0])
+            if ($h.Machine -ne 0x8664) { throw "$($check[0]) machine 0x$('{0:X}' -f $h.Machine), expected 0x8664" }
+            if ($h.Subsystem -ne $check[1]) { throw "$($check[0]) subsystem $($h.Subsystem), expected $($check[1])" }
+          }
+          $stage = "fork-release\EffectCraft-fork-win-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item "$bin\effectcraft.exe", "$bin\effectcraft-cli.exe" $stage
+          Copy-Item packaging\windows\portable.txt $stage
+          foreach ($f in 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE') { if (Test-Path $f) { Copy-Item $f $stage } }
+          Set-Content -LiteralPath "$stage\commit.txt" -Value $env:GITHUB_SHA -NoNewline
+          Compress-Archive -Path "$stage\*" -DestinationPath fork-release\EffectCraft-fork-win-x64.zip -CompressionLevel Optimal
+          Set-Content -LiteralPath fork-release\commit.txt -Value $env:GITHUB_SHA -NoNewline
+          Get-ChildItem fork-release | Format-Table Name, Length
+
+      # What an agent on the partner's PC runs. The fork-only commands (text.apply, layer.bounds)
+      # are what motion-kit's guards and the per-word text presets need; upstream lacks them.
+      - name: Smoke-test the CLI from the zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $t = "smoke"
+          Expand-Archive fork-release\EffectCraft-fork-win-x64.zip -DestinationPath $t -Force
+          $cli = Resolve-Path "$t\effectcraft-cli.exe"
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed" }
+          $cmds = (& $cli commands --json | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "commands --json failed" }
+          foreach ($id in 'text.apply', 'layer.bounds') {
+            if ($cmds -notmatch [regex]::Escape("`"$id`"")) { throw "fork command $id missing from commands --json" }
+            Write-Host "ok fork command $id"
+          }
+          $out = (& $cli script --eval "writeLn('smoke-ok')" --empty | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'smoke-ok') { throw "headless script failed: $out" }
+          & $cli render --demo --out "$t\smoke.mp4" --end 0.5 --resolution quarter --cpu
+          if ($LASTEXITCODE -ne 0) { throw "CPU render failed" }
+          if ((Get-Item "$t\smoke.mp4").Length -lt 1000) { throw "smoke.mp4 is empty" }
+          Write-Host "ok render $((Get-Item "$t\smoke.mp4").Length) bytes"
+
+      # commit.txt last: a downloader sees the new commit only once its zip is up.
+      - name: Publish to the fork-windows release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view fork-windows --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create fork-windows --repo $env:GITHUB_REPOSITORY --prerelease --target $env:GITHUB_SHA --title "EffectCraft fork for Windows x64 (latest main)" --notes "Built from main on every push: portable effectcraft.exe + effectcraft-cli.exe (unsigned). Unzip anywhere; commit.txt names the source commit."
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload fork-windows fork-release/EffectCraft-fork-win-x64.zip --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release upload fork-windows fork-release/commit.txt --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
