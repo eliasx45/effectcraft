@@ -631,14 +631,27 @@ fn style_wants(style: &str) -> (u16, bool) {
 /// Resolve a family + style name. Family matching is case-insensitive; a style that the family
 /// lacks picks the nearest weight and synthesises bold (≥ 600 requested, ≤ 500 found) or italic.
 pub fn resolve(family: &str, style: &str) -> Resolved {
-    if let Some(r) = resolve_in(family, style).or_else(|| resolve_by_name(family, style)) {
+    let lookup = || resolve_in(family, style).or_else(|| resolve_by_name(family, style));
+    let found = lookup();
+    // A family found among the faces known so far can still lack the style there while an
+    // installed face has it: Inter is bundled in Regular, Medium, SemiBold, Bold and Italic only,
+    // so `Inter` `Black` / `ExtraBold` drew the bundled Bold until something else happened to scan
+    // the system fonts (the app scans at launch, a headless render never did). A style the known
+    // faces don't satisfy scans first, then resolves again.
+    if let Some(r) = found
+        && (system_scanned() || style_satisfied(&r, style))
+    {
         return r;
     }
-    if !system_scanned() && !family.is_empty() && !family.eq_ignore_ascii_case(DEFAULT_FAMILY) {
+    let scan_may_help = found.is_some() || (!family.is_empty() && !family.eq_ignore_ascii_case(DEFAULT_FAMILY));
+    if !system_scanned() && scan_may_help {
         scan_system();
-        if let Some(r) = resolve_in(family, style).or_else(|| resolve_by_name(family, style)) {
+        if let Some(r) = lookup() {
             return r;
         }
+    }
+    if let Some(r) = found {
+        return r;
     }
     // An unavailable PostScript cut such as `Inter-Light` can still use an installed
     // `Inter` Light face whose PostScript name changed between font releases.
@@ -652,6 +665,20 @@ pub fn resolve(family: &str, style: &str) -> Resolved {
     let mut r = resolve_in(DEFAULT_FAMILY, style).unwrap_or(Resolved { face: 0, synth_bold: false, synth_italic: false, missing: true, instance: None });
     r.missing = !family.is_empty() && !family.eq_ignore_ascii_case(DEFAULT_FAMILY);
     r
+}
+
+/// Whether resolved face `r` draws `style` as asked: the style itself (or a named instance of
+/// it), or a face of the weight and slant the style name stands for (`Heavy` = a 900 face). A
+/// nearest-weight substitute (Bold for `Black`) or a synthesised bold / italic is not.
+fn style_satisfied(r: &Resolved, style: &str) -> bool {
+    if r.instance.is_some() {
+        return true;
+    }
+    if r.synth_bold || r.synth_italic {
+        return false;
+    }
+    let f = face(r.face);
+    same_style(&f.info.style, style) || style_wants(style) == (f.info.weight, f.info.italic)
 }
 
 fn postscript_style_hint(name: &str) -> Option<(&str, &str)> {
@@ -686,7 +713,8 @@ fn resolve_in(family: &str, style: &str) -> Option<Resolved> {
     if fam.is_empty() {
         return None;
     }
-    if let Some(f) = fam.iter().find(|f| f.info.style.eq_ignore_ascii_case(style)) {
+    // `Extra Bold` is `ExtraBold` (font releases spell their style names differently).
+    if let Some(f) = fam.iter().find(|f| same_style(&f.info.style, style)) {
         return Some(Resolved { face: f.id, synth_bold: false, synth_italic: false, missing: false, instance: None });
     }
     // A variable face's named instance (SF Pro `Bold`: the variable face at `wght` 700).
@@ -1157,6 +1185,39 @@ mod tests {
         let bytes = face.static_bytes().unwrap();
         assert!(std::ptr::eq(bytes.as_ptr(), face.bytes().unwrap().as_ptr()), "shared, not copied");
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// `Inter` `Black` / `ExtraBold` drew the bundled Bold (the nearest bundled weight) whenever the
+    /// system fonts weren't scanned yet, which headless renders never did: a style the known faces
+    /// only approximate now scans first. (End to end, in a fresh process: the CLI test
+    /// `newtext_inter_styles_draw_their_own_faces`.)
+    #[test]
+    fn a_nearest_weight_substitute_does_not_satisfy_a_style() {
+        let ids = |style: &str| all_faces().into_iter().find(|f| f.info.origin == "bundled" && f.info.family == "Inter" && f.info.style == style).unwrap().id;
+        let plain = |face| Resolved { face, synth_bold: false, synth_italic: false, missing: false, instance: None };
+        let bold = plain(ids("Bold"));
+        assert!(style_satisfied(&bold, "Bold"));
+        assert!(style_satisfied(&plain(ids("SemiBold")), "Semi Bold"));
+        assert!(style_satisfied(&plain(ids("Medium")), "medium"));
+        assert!(style_satisfied(&plain(ids("Regular")), ""), "no style is the regular face");
+        assert!(style_satisfied(&plain(ids("Regular")), "Book"), "a 400 face for a 400 name");
+        for style in ["Black", "ExtraBold", "Extra Bold", "Heavy", "Bold Italic"] {
+            assert!(!style_satisfied(&bold, style), "Bold is not {style}");
+        }
+        assert!(!style_satisfied(&Resolved { synth_bold: true, ..plain(ids("Medium")) }, "Bold"), "synthesised bold");
+        // Whatever the installed fonts, every style resolves to a face of its own weight when the
+        // family has one (installed or bundled), never to the bundled Bold.
+        scan_system();
+        for (style, weight) in [("Regular", 400), ("Medium", 500), ("SemiBold", 600), ("Bold", 700), ("ExtraBold", 800), ("Extra Bold", 800), ("Black", 900)] {
+            let has = all_faces().into_iter().any(|f| f.info.family.eq_ignore_ascii_case("Inter") && !f.info.italic && f.info.weight == weight);
+            let r = resolve("Inter", style);
+            if has && r.instance.is_none() {
+                assert_eq!(face(r.face).info.weight, weight, "Inter {style}: drew {:?}", face(r.face).info.style);
+                assert!(!r.synth_bold && !r.missing, "Inter {style}");
+            } else {
+                eprintln!("no installed Inter at weight {weight}: {style} skipped");
+            }
+        }
     }
 
     #[test]

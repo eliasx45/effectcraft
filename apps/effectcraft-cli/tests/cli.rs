@@ -306,6 +306,62 @@ fn script_file_and_eval() {
     assert!(err.contains(".jsxbin scripts are not supported: run the .jsx source") && !err.contains("SyntaxError"), "{err}");
 }
 
+/// `layer.newText {font: "Inter", style}` draws the style's own face in a fresh headless process:
+/// `Black` and `ExtraBold` drew the bundled Inter Bold (Inter is bundled in Regular, Medium,
+/// SemiBold, Bold and Italic only, and a headless run never scanned the installed fonts for the
+/// rest). Each style the installed fonts offer resolves to its own face (`text.fontFeatures`, the
+/// renderer's own resolution) and draws heavier ink than the style before it; styles not
+/// installed on the machine are skipped.
+#[test]
+fn newtext_inter_styles_draw_their_own_faces() {
+    let installed = ok_json(&["exec", "text.fonts", "--params", r#"{"query":"Inter"}"#, "--empty"]);
+    let inter: Vec<String> = installed["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["family"] == "Inter")
+        .map(|f| f["styles"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().replace(' ', "")).collect())
+        .unwrap_or_default();
+    let styles: Vec<&str> = ["Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"].into_iter().filter(|s| inter.iter().any(|i| i == s)).collect();
+    eprintln!("Inter styles here: {inter:?}");
+    assert!(styles.len() >= 4, "the bundled Inter offers Regular … Bold: {inter:?}");
+    let proj = tmp("inter-styles.ecproj");
+    let p = proj.to_str().unwrap();
+    let mut args: Vec<String> = vec!["run".into(), "comp.new".into(), r#"{"name":"Styles","width":900,"height":960,"frameRate":30,"duration":1}"#.into()];
+    args.extend(["layer.newSolid".into(), r##"{"name":"BG","color":"#ffffff","width":900,"height":960}"##.into()]);
+    for (i, st) in styles.iter().enumerate() {
+        let y = 80 + i * 160;
+        args.extend([
+            "layer.newText".into(),
+            format!(r##"{{"text":"Hamburgefonstiv","font":"Inter","style":"{st}","size":96,"fill":"#000000","position":[450,{y}]}}"##),
+        ]);
+    }
+    args.extend(["--empty".into(), "--save-as".into(), p.into()]);
+    let v = ok_json(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let layers: Vec<u64> =
+        v["result"].as_array().unwrap().iter().filter(|r| r["command"] == "layer.newText").map(|r| r["result"]["layer"].as_u64().unwrap()).collect();
+    // The face each layer resolves to, each in a fresh process (no font scan done yet).
+    for (st, l) in styles.iter().zip(&layers) {
+        let f = ok_json(&["exec", "text.fontFeatures", "--params", &format!(r#"{{"layer":{l}}}"#), p]);
+        assert_eq!(f["family"], "Inter", "{st}: {f}");
+        assert_eq!(f["style"].as_str().unwrap().replace(' ', ""), *st, "Inter {st} drew another face: {f}");
+    }
+    // And what it draws: each heavier style puts down more ink than the one before.
+    let png = tmp("inter-styles.png");
+    ok_json(&["render-frame", p, "--comp", "Styles", "--time", "0", "--out", png.to_str().unwrap()]);
+    let img = image::open(&png).unwrap().to_luma8();
+    let ink: Vec<u64> = (0..styles.len())
+        .map(|i| {
+            let (top, bottom) = ((i * 160) as u32, ((i * 160) + 160).min(960) as u32);
+            (top..bottom).flat_map(|y| (0..900).map(move |x| (x, y))).map(|(x, y)| u64::from(255 - img.get_pixel(x, y).0[0])).sum()
+        })
+        .collect();
+    eprintln!("ink per style {:?}", styles.iter().zip(&ink).collect::<Vec<_>>());
+    for k in 1..styles.len() {
+        assert!(ink[k] > ink[k - 1] + ink[k - 1] / 50, "{} ({}) is not heavier than {} ({})", styles[k], ink[k], styles[k - 1], ink[k - 1]);
+    }
+}
+
 /// `script --save-as` saves only a script that ran cleanly: a syntax error or a thrown error leaves
 /// an existing project file untouched (it used to be replaced by the half-built or empty project).
 #[test]
