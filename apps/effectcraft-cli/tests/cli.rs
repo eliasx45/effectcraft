@@ -426,6 +426,43 @@ fn expression_syntax_errors_fail_script_and_render_loudly() {
     assert!(pngs() > 0, "--allow-expression-errors renders");
 }
 
+/// `script main.jsx` run from the script's own folder (a bare, relative file name): its
+/// `#include "lib/a.jsx"` resolves next to it, an include inside `lib/a.jsx` resolves next to
+/// `lib/a.jsx` (not the working folder), and an include cycle is inlined once. Before, a bare name
+/// had no folder at all and every relative include failed ("the script has no folder to look
+/// in"): only an absolute script path worked.
+#[test]
+fn script_relative_includes_resolve_next_to_each_file() {
+    let dir = tmp("rel-include");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("lib/deep")).unwrap();
+    std::fs::write(dir.join("main.jsx"), "#include \"lib/a.jsx\"\n//@include \"lib/deep/c.jsx\"\n[a, b, c, typeof cycled]").unwrap();
+    std::fs::write(dir.join("lib/a.jsx"), "#include \"b.jsx\"\nvar a = 'a' + b;").unwrap();
+    // b.jsx includes c.jsx, which includes a.jsx back: a cycle, cut where it closes.
+    std::fs::write(dir.join("lib/b.jsx"), "#include \"deep/c.jsx\"\nvar b = 'b';").unwrap();
+    std::fs::write(dir.join("lib/deep/c.jsx"), "#include \"../a.jsx\"\nvar c = 'c';\nvar cycled = 1;").unwrap();
+    for name in ["main.jsx", "./main.jsx"] {
+        let out = bin().current_dir(&dir).args(["script", name, "--empty", "--json"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{name}: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(v["result"], json!(["ab", "b", "c", "number"]), "{name}: {v}");
+    }
+    // The same from another folder (a relative path with a folder) and as an absolute path.
+    let parent = dir.parent().unwrap();
+    let out = bin().current_dir(parent).args(["script", "rel-include/main.jsx", "--empty", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = bin().args(["script", dir.join("main.jsx").to_str().unwrap(), "--empty", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    // A missing include still names the file it looked for, next to the including file.
+    std::fs::write(dir.join("lib/b.jsx"), "#include \"nope.jsx\"\nvar b = 'b';").unwrap();
+    let out = bin().current_dir(&dir).args(["script", "main.jsx", "--empty"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("lib/nope.jsx") || err.contains("lib\\nope.jsx"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `script --save-as` saves only a script that ran cleanly: a syntax error or a thrown error leaves
 /// an existing project file untouched (it used to be replaced by the half-built or empty project).
 #[test]

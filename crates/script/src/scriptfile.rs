@@ -15,8 +15,21 @@ pub(crate) const MAX_FILE_BYTES: usize = 16 << 20;
 
 /// The folder of the script file `name` runs from: `None` for the Script Console and for scripts
 /// run by name or from code, which have no file.
+///
+/// A bare file name (`effectcraft-cli script main.jsx`, run from the script's own folder) is in
+/// the current folder: before, it had no folder at all, so its relative `#include`s failed with
+/// "the script has no folder to look in" and only an absolute script path worked. A bare name
+/// needs an extension (`main.jsx`), so the names of code without a file (`eval`, `console`)
+/// never pick up the current folder.
 pub(crate) fn script_dir(s: &Session, name: &str) -> Option<PathBuf> {
-    let parent = Path::new(name).parent().filter(|p| !p.as_os_str().is_empty())?;
+    let path = Path::new(name);
+    let parent = path.parent()?;
+    let parent = if parent.as_os_str().is_empty() {
+        path.extension()?;
+        Path::new(".")
+    } else {
+        parent
+    };
     s.services.exists(name).then(|| normalize(&parent.to_string_lossy()))
 }
 
