@@ -7,7 +7,8 @@
 //! exporter) answers by encoding in software or restarting the session.
 //!
 //! A session is made for one size, frame rate, average bitrate and key-frame interval, High
-//! profile, BT.709, with the hardware encoder required and frame reordering off (no B-frames:
+//! profile, BT.709, a quality of [`QUALITY`] within the bitrate, with the hardware encoder
+//! required and frame reordering off (no B-frames:
 //! samples come out in the order pictures go in, so the MP4 needs no composition offsets).
 //! Pictures go in as biplanar 4:2:0 8-bit video range (`420v`) from the session's own
 //! IOSurface-backed pool, filled by safe code ([`crate::prores_pack::pack_nv12`]); encoding is
@@ -33,6 +34,12 @@ use objc2_video_toolbox::{
 
 use crate::prores_pack::RowsMut;
 use crate::videotoolbox_enc::{Locked, color_names, planes_mut};
+
+/// `kVTCompressionPropertyKey_Quality` of a session (0–1). At 0.95 a 1080×1920 key frame of a
+/// 3 px dot grid at 15 Mbps keeps its dots (max error 2/255, against 20/255 without it) and a
+/// motion-graphics comp's frames match or beat the plain average-bitrate encode's PSNR, at
+/// well under the bitrate.
+const QUALITY: f64 = 0.95;
 
 /// Biplanar Y' + interleaved Cb Cr, 4:2:0, 8-bit video range: the session's source format.
 pub(crate) const NV12: u32 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -236,6 +243,15 @@ impl Session {
         };
         for (k, v) in color_keys.into_iter().zip(names) {
             s.set(k, v.as_ref())?;
+        }
+        // Quality within the bitrate: with only an average bitrate the encoder coded each key frame
+        // (every 2 s) coarsely and repaired it over the next frames, so fine detail (a 3 px dot grid)
+        // went soft at every key frame. The average bitrate still bounds the movie. Best effort: an
+        // encoder that doesn't take it encodes as before.
+        // SAFETY: reading an immutable framework constant.
+        let k_quality = unsafe { objc2_video_toolbox::kVTCompressionPropertyKey_Quality };
+        if let Err(e) = s.set(k_quality, CFNumber::new_f64(QUALITY).as_ref()) {
+            log::debug!(target: "effectcraft_platform", "hardware H.264: {e}");
         }
         Ok(s)
     }

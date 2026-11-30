@@ -74,7 +74,33 @@ pub(crate) fn avc_entry(avcc: &[u8], ps: Option<(Vec<u8>, Vec<u8>)>, w: u32, h: 
         let (sps, pps) = ps.unwrap_or_default();
         filmcraft_isobmff::AvcConfig::new(vec![sps], vec![pps], 4)
     });
-    SampleEntry::avc(cfg, w as u16, h as u16)
+    with_bt709(SampleEntry::avc(cfg, w as u16, h as u16))
+}
+
+/// The movie's colour description in the container as well (`colr` `nclx`: BT.709 primaries,
+/// transfer and matrix, limited range), matching the stream's VUI. Before, only the VUI said so:
+/// apps that read the container's description (QuickTime, browsers, editors) had none, and
+/// movies were remuxed with ffmpeg to get one.
+pub(crate) fn with_bt709(mut entry: SampleEntry) -> SampleEntry {
+    if let Some(v) = entry.video.as_mut() {
+        v.color = Some(filmcraft_isobmff::ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false });
+    }
+    entry
+}
+
+/// The video track timescale of an MP4 at `rate`: the frame rate's numerator doubled until it is
+/// at least 10 000, as ffmpeg's MP4 muxer does (30 fps → 15 360, 24 → 12 288, 25 → 12 800; 29.97
+/// = 30000/1001 stays 30 000). Durations and offsets are the rate's in units of 1/num s times
+/// the returned factor. A timescale of 30 was valid, but tools that copy or join streams
+/// (`ffmpeg -c copy`, concat, editors) expect ffmpeg's, so renders were remuxed for timescale
+/// parity with the footage they were compared or joined with.
+pub(crate) fn mp4_video_timescale(rate: FrameRate) -> (u32, i64) {
+    let num = u32::try_from(rate.num).unwrap_or(u32::MAX).max(1);
+    let mut k: u32 = 1;
+    while num.saturating_mul(k) < 10_000 && k < 1 << 20 {
+        k *= 2;
+    }
+    (num.saturating_mul(k), i64::from(k))
 }
 
 /// The H.264 encoder of a movie of `total` frames: the hardware encoder when asked for
@@ -92,8 +118,9 @@ fn h264_encoder(w: u32, h: u32, rate: FrameRate, kbps: u32, total: u64) -> Resul
     software_h264(w, h, rate, kbps, total)
 }
 
-/// FilmCraft's encoder: parallel keyframe groups ([`crate::h264_groups`]) when the movie has more
-/// than one group to run at once and [`crate::speed::parallel_h264`], else one encoder.
+/// FilmCraft's encoder in keyframe groups ([`crate::h264_groups`]), as many at once as fit, each
+/// coded in two passes, when [`crate::speed::parallel_h264`]; else (`EFFECTCRAFT_H264_PARALLEL=0`,
+/// the web) one single-pass encoder.
 fn software_h264(w: u32, h: u32, rate: FrameRate, kbps: u32, total: u64) -> Result<Box<dyn VideoEncoder>> {
     let cfg = h264_config(w, h, rate, kbps);
     if cfg!(not(target_arch = "wasm32")) && crate::speed::parallel_h264() {
@@ -101,11 +128,10 @@ fn software_h264(w: u32, h: u32, rate: FrameRate, kbps: u32, total: u64) -> Resu
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let p = plan(w, h, u64::from(cfg.keyint), total, cores, QUEUE_BUDGET);
         let p = plan_with_env(p, std::env::var(GROUPS_ENV).ok().as_deref(), std::env::var(THREADS_ENV).ok().as_deref());
-        if p.lanes > 1 {
-            let threads = if p.threads == 0 { "all cores".to_string() } else { format!("{} threads", p.threads) };
-            log::info!(target: "effectcraft_export", "H.264: {} keyframe groups at once, {threads} each", p.lanes);
-            return Ok(Box::new(GroupedH264::new(cfg, rate.den, p)?));
-        }
+        // Always in groups (one at a time when only one fits): each group is coded in two passes.
+        let threads = if p.threads == 0 { "all cores".to_string() } else { format!("{} threads", p.threads) };
+        log::info!(target: "effectcraft_export", "H.264: {} keyframe groups at once, {threads} each, two passes", p.lanes);
+        return Ok(Box::new(GroupedH264::new(cfg, rate.den, p)?.with_two_pass()));
     }
     Ok(Box::new(H264::with_config(cfg, rate)?))
 }
@@ -214,7 +240,7 @@ impl HwH264 {
 impl VideoEncoder for HwH264 {
     fn sample_entry(&self) -> SampleEntry {
         let (sps, pps) = self.ps.clone().unwrap_or_default();
-        SampleEntry::avc(filmcraft_isobmff::AvcConfig::new(vec![sps], vec![pps], 4), self.cfg.width as u16, self.cfg.height as u16)
+        with_bt709(SampleEntry::avc(filmcraft_isobmff::AvcConfig::new(vec![sps], vec![pps], 4), self.cfg.width as u16, self.cfg.height as u16))
     }
     fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
         rgba_to_yuv420(rgba, self.cfg.width as usize, self.cfg.height as usize, &mut self.y, &mut self.u, &mut self.v);
@@ -484,13 +510,16 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let opts = WriterOptions::new(brand);
         let movie_ts = opts.movie_timescale.max(1) as i128;
         let mut mux: Writer = Mp4Writer::new(&mut file, opts).map_err(mux_err)?;
-        let mut vcfg = TrackConfig::new(venc.sample_entry(), rate.num as u32);
+        // H.264 MP4s use ffmpeg's track timescale (`mp4_video_timescale`); other movies keep the
+        // frame rate's numerator. `ts_k` scales the encoders' 1/num-second units to it.
+        let (track_ts, ts_k) = if fmt == OutputFormat::H264 { mp4_video_timescale(rate) } else { (rate.num as u32, 1) };
+        let mut vcfg = TrackConfig::new(venc.sample_entry(), track_ts);
         if let Some(start) = venc.media_start() {
             // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
             // from the media duration and drop the last frame.
             let frames_ts = st.total as i128 * rate.den as i128;
             let seg = (frames_ts * movie_ts + rate.num as i128 / 2) / rate.num as i128;
-            vcfg.edits = vec![filmcraft_isobmff::Edit { segment_duration: seg as u64, media_time: start, media_rate: 0x10000 }];
+            vcfg.edits = vec![filmcraft_isobmff::Edit { segment_duration: seg as u64, media_time: start.saturating_mul(ts_k), media_rate: 0x10000 }];
         }
         let vt = mux.add_track(vcfg).map_err(mux_err)?;
         let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
@@ -526,7 +555,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let mut muxed = 0u64;
         let mut write_video = |mux: &mut Writer, ps: Vec<Packet>| -> Result<u64> {
             for p in ps {
-                mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key }).map_err(mux_err)?;
+                let duration = u32::try_from(rate.den.saturating_mul(ts_k)).map_err(|_| mux_err("frame duration out of range"))?;
+                let cto = i32::try_from(i64::from(p.cto).saturating_mul(ts_k)).map_err(|_| mux_err("composition offset out of range"))?;
+                mux.write_sample(vt, WriteSample { data: &p.data, duration, composition_offset: cto, is_sync: p.key }).map_err(mux_err)?;
                 muxed += 1;
             }
             Ok(muxed)
@@ -584,6 +615,25 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ffmpeg's MP4 video timescale: the frame rate's numerator doubled up to at least 10 000.
+    #[test]
+    fn mp4_timescales_follow_ffmpeg() {
+        for ((num, den), ts) in [
+            ((30, 1), 15_360),
+            ((24, 1), 12_288),
+            ((25, 1), 12_800),
+            ((60, 1), 15_360),
+            ((30_000, 1001), 30_000),
+            ((24_000, 1001), 24_000),
+            ((2997, 125), 11_988),
+            ((1, 1), 16_384),
+        ] {
+            let (got, k) = mp4_video_timescale(FrameRate::new(num, den));
+            assert_eq!(got, ts, "{num}/{den}");
+            assert_eq!(i64::from(got), num * k, "{num}/{den}: a whole multiple of the numerator");
+        }
+    }
 
     #[test]
     fn yuv_of_primaries() {

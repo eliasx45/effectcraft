@@ -13,7 +13,9 @@
 //! - Decode times stay one sample duration apart across groups; composition offsets are worked
 //!   out from each picture's presentation time and its place in the joined stream, so a group
 //!   that codes fewer frames than its B-frame delay (a one-frame last group) is still timed right.
-//! - Rate control starts again in each group (each aims at the movie's bitrate on its own).
+//! - Rate control starts again in each group (each aims at the movie's bitrate on its own). A
+//!   movie export codes each group in two passes ([`GroupedH264::with_two_pass`]): single-pass
+//!   rate control started every group blind and coded its key frame too coarsely.
 //! - Frames wait for their group's encoder as 4:2:0 pictures; at most [`QUEUE_BUDGET`] of them
 //!   (groups at once = budget / group size, at most one per core). A movie of one group encodes
 //!   exactly as the single encoder did.
@@ -112,6 +114,8 @@ pub(crate) struct GroupedH264 {
     delay: i64,
     /// Tells the group threads to give up (the export stopped).
     stop: Arc<AtomicBool>,
+    /// Each group in two passes ([`encode_group`]).
+    two_pass: bool,
 }
 
 impl GroupedH264 {
@@ -136,7 +140,15 @@ impl GroupedH264 {
             emitted: 0,
             delay,
             stop: Arc::new(AtomicBool::new(false)),
+            two_pass: false,
         })
+    }
+
+    /// Encode every group in two passes (movie exports): a first pass measures each frame's
+    /// cost, so the group's opening key frame gets the bits it needs (see [`encode_group`]).
+    pub(crate) fn with_two_pass(mut self) -> Self {
+        self.two_pass = true;
+        self
     }
 
     /// Start the group whose first frame is `first`: the group fed so far has all its frames;
@@ -149,10 +161,10 @@ impl GroupedH264 {
             self.join_front(out)?;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let (cfg, want, den, stop) = (self.cfg.clone(), self.avcc.clone(), self.den, self.stop.clone());
+        let (cfg, want, den, stop, two_pass) = (self.cfg.clone(), self.avcc.clone(), self.den, self.stop.clone(), self.two_pass);
         let handle = std::thread::Builder::new()
             .name("h264-group".into())
-            .spawn(move || encode_group(cfg, &want, den, rx, &stop))
+            .spawn(move || encode_group(cfg, &want, den, rx, &stop, two_pass))
             .map_err(|e| ExportError::Encode(format!("cannot start an H.264 encoder thread: {e}")))?;
         self.running.push_back(Lane { tx: Some(tx), handle });
         self.open = Some(first);
@@ -190,8 +202,51 @@ impl GroupedH264 {
 }
 
 /// Encode one group: the frames `rx` brings until it closes, then the rest the encoder holds.
-fn encode_group(cfg: EncoderConfig, want: &[u8], den: i64, rx: Receiver<(u64, Yuv)>, stop: &AtomicBool) -> Coded {
+///
+/// `two_pass`: the group's frames are kept and encoded twice: a quick first pass (the Speed
+/// preset) measures every frame's cost, and the second pass spends the group's bitrate on that
+/// plan. Single-pass rate control starts each group blind: it guessed the opening key frame's cost
+/// low, coded it coarsely and then spent the next frames repairing it, so every key frame (every
+/// 2 s, as each group restarts) came out soft: a 3 px dot grid lost a quarter of its contrast
+/// there and fine detail "breathed" at each key frame.
+fn encode_group(cfg: EncoderConfig, want: &[u8], den: i64, rx: Receiver<(u64, Yuv)>, stop: &AtomicBool, two_pass: bool) -> Coded {
     let (w, cw) = (cfg.width as usize, (cfg.width as usize).div_ceil(2));
+    let pts = |i: u64| i64::try_from(i).unwrap_or(i64::MAX).saturating_mul(den);
+    if two_pass {
+        let mut frames: Vec<(u64, Yuv)> = Vec::new();
+        for f in rx {
+            if stop.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
+            }
+            frames.push(f);
+        }
+        let first_cfg = EncoderConfig { pass: filmcraft_h264enc::Pass::First, preset: filmcraft_h264enc::Preset::Speed, ..cfg.clone() };
+        let mut first = filmcraft_h264enc::Encoder::new(first_cfg).map_err(enc_err)?;
+        for (i, p) in &frames {
+            if stop.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
+            }
+            let frame = YuvFrame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: cw };
+            first.try_encode(&frame, pts(*i)).map_err(enc_err)?;
+        }
+        first.flush();
+        let stats = first.pass_stats().ok_or_else(|| enc_err("the H.264 first pass kept no statistics"))?;
+        drop(first);
+        let mut enc = filmcraft_h264enc::Encoder::new(EncoderConfig { pass: filmcraft_h264enc::Pass::Second(stats), ..cfg }).map_err(enc_err)?;
+        if enc.avcc() != want {
+            return Err(ExportError::Encode("H.264 keyframe groups would have different parameter sets".into()));
+        }
+        let mut out = Vec::new();
+        for (i, p) in &frames {
+            if stop.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
+            }
+            let frame = YuvFrame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: cw };
+            out.extend(enc.try_encode(&frame, pts(*i)).map_err(enc_err)?);
+        }
+        out.extend(enc.flush());
+        return Ok(out);
+    }
     let mut enc = filmcraft_h264enc::Encoder::new(cfg).map_err(enc_err)?;
     if enc.avcc() != want {
         return Err(ExportError::Encode("H.264 keyframe groups would have different parameter sets".into()));
@@ -202,8 +257,7 @@ fn encode_group(cfg: EncoderConfig, want: &[u8], den: i64, rx: Receiver<(u64, Yu
             return Err(ExportError::Cancelled);
         }
         let frame = YuvFrame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: cw };
-        let pts = i64::try_from(i).unwrap_or(i64::MAX).saturating_mul(den);
-        out.extend(enc.try_encode(&frame, pts).map_err(enc_err)?);
+        out.extend(enc.try_encode(&frame, pts(i)).map_err(enc_err)?);
     }
     out.extend(enc.flush());
     Ok(out)
@@ -358,6 +412,32 @@ mod tests {
             assert_eq!(serial[j].data, grouped[j].data, "sample {j}");
             assert_eq!(serial[j].cto, grouped[j].cto, "sample {j}");
         }
+    }
+
+    /// Two passes per group: the same joined, timed stream (every frame once, a key frame at each
+    /// group), and each group's opening key frame no longer starved: it is coded at least as
+    /// finely as single-pass rate control coded it (on the same frames, the same bitrate).
+    #[test]
+    fn two_pass_groups_join_and_spend_on_the_key_frame() {
+        let (w, h) = (64usize, 48usize);
+        let rate = effectcraft_time::FrameRate::new(10, 1);
+        let mut cfg = crate::encode::h264_config(w as u32, h as u32, rate, 400);
+        cfg.keyint = 5;
+        let pics = frames(16, w, h);
+        let mut one = GroupedH264::new(cfg.clone(), rate.den, Plan { lanes: 3, threads: 1 }).unwrap();
+        let single = encode_all(&mut one, &pics, 4);
+        let mut two = GroupedH264::new(cfg.clone(), rate.den, Plan { lanes: 3, threads: 1 }).unwrap().with_two_pass();
+        let ps = encode_all(&mut two, &pics, 4);
+        assert_eq!(ps.len(), 16);
+        for j in [0, 5, 10, 15] {
+            assert!(ps[j].key, "sample {j} starts a group");
+        }
+        let mut pts: Vec<i64> = ps.iter().enumerate().map(|(j, p)| (j as i64 - 1) * rate.den + i64::from(p.cto)).collect();
+        pts.sort_unstable();
+        assert_eq!(pts, (0..16).collect::<Vec<i64>>());
+        assert!(ps[0].data.len() >= single[0].data.len(), "key frame: {} bytes in two passes, {} in one", ps[0].data.len(), single[0].data.len());
+        let one_ps = filmcraft_h264enc::Encoder::new(EncoderConfig { threads: 1, ..cfg.clone() }).unwrap();
+        assert_eq!(two.avcc, one_ps.avcc(), "the same parameter sets");
     }
 
     #[test]
