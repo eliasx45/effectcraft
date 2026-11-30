@@ -136,6 +136,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            draft / fast exports (not bit-exact): --hw-h264 encodes H.264 on
                                            the hardware encoder (macOS), --hw-decode decodes footage on the
                                            hardware decoders, --fast = both
+                                           an expression that doesn't compile (in the rendered comps or
+                                           their precomps) fails the render before it starts, naming comp,
+                                           layer, property and expression; --allow-expression-errors
+                                           renders anyway (those properties keep their keyframed values)
   compare A.png B.png [--threshold L] [--min-psnr DB] [--max-side PX] [--amplify K] [--diff D.png]
                                            compare two PNG/JPEG images (max/mean abs diff, PSNR, SSIM, changed
                                            pixels; --diff writes a heatmap); exit 1 when they don't pass
@@ -152,7 +156,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            (app.project, comps, layers, properties…); prints writeLn
                                            output and the result; errors exit 1 with file:line:col;
                                            --save / --save-as save the result only when the script
-                                           ran without an error (a failed script never overwrites a file)
+                                           ran without an error (a failed script never overwrites a file);
+                                           an expression it set that doesn't compile is such an error
   replay SCRIPT.jsonl [--keep-going] [--bless]
                                            replay a repro script headless (journal.export, crash repros):
                                            per-step ok/error and the first failure; exits 1 when a step
@@ -317,6 +322,7 @@ const FLAGS: &[&str] = &[
     "--work-area",
     "--queue",
     "--link-output",
+    "--allow-expression-errors",
     "--ops",
     "--small",
     "--adv3d",
@@ -647,6 +653,17 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
     };
     let mut b = backend(args, false)?;
     let r = b.exec("script.run", json!({"code": code, "name": name}))?;
+    // Expressions the script left failing: each named on stderr. One that doesn't compile never
+    // runs (its property silently keeps its keyframed value in every frame), so it fails the script
+    // like a script error: exit 1, nothing saved.
+    let syntax_errors = report_expression_errors(&r);
+    let mut r = r;
+    if syntax_errors > 0 && r.get("error").is_none_or(Value::is_null) {
+        r["error"] = json!({
+            "message": format!("{syntax_errors} expression{} set by the script {} compile (listed above)", if syntax_errors == 1 { "" } else { "s" }, if syntax_errors == 1 { "doesn't" } else { "don't" }),
+            "file": name,
+        });
+    }
     let error = r.get("error").filter(|e| !e.is_null());
     // A script that failed (a syntax error, or an error thrown part-way) leaves a project that is
     // not what it meant to build: never let --save / --save-as replace a good file with it.
@@ -688,6 +705,28 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
         return Err(Failure::Error(msg));
     }
     Ok(())
+}
+
+/// Print `script.run`'s `expressionErrors` on stderr, one line each (comp, layer, property,
+/// message, expression text); returns how many don't compile.
+fn report_expression_errors(r: &Value) -> usize {
+    let Some(errors) = r.get("expressionErrors").filter(|e| !e.is_null()) else { return 0 };
+    let list = errors["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut syntax = 0;
+    for e in list {
+        let line = effectcraft_engine::commands::expr_tools::describe_json(e);
+        if e["syntax"].as_bool() == Some(true) {
+            syntax += 1;
+            note!("expression syntax error: {line}");
+        } else {
+            note!("expression error (at the comp's current time): {line}");
+        }
+    }
+    let count = errors["count"].as_u64().unwrap_or(list.len() as u64);
+    if count > list.len() as u64 {
+        note!("… and {} more expression errors", count - list.len() as u64);
+    }
+    syntax
 }
 
 /// `replay SCRIPT.jsonl`: run a repro script against a headless session (its start line picks
@@ -1250,6 +1289,25 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             r["frames"],
             r["outputModuleSummary"].as_str().unwrap_or("")
         );
+    }
+    // An expression that doesn't compile never runs: its property would silently keep its keyframed
+    // value in every frame. Name each one, and don't render unless asked to anyway.
+    let roots: Vec<_> = s.project.render_queue.iter().filter(|i| i.render).map(|i| i.comp).collect();
+    let broken = effectcraft_engine::commands::expr_tools::syntax_errors(&s, &roots);
+    for e in &broken {
+        note!("expression syntax error: {}", effectcraft_engine::commands::expr_tools::describe_json(e));
+    }
+    if !broken.is_empty() && !args.flag("--allow-expression-errors") {
+        let n = broken.len();
+        return Err(Failure::Error(format!(
+            "{n} expression{} {} compile (listed above), so {} would keep {} keyframed value{} in every frame; fix {} or pass --allow-expression-errors",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "doesn't" } else { "don't" },
+            if n == 1 { "its property" } else { "their properties" },
+            if n == 1 { "its" } else { "their" },
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "it" } else { "them" },
+        )));
     }
     s.execute("renderQueue.render", json!({"wait": false})).map_err(err)?;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());

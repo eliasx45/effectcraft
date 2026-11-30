@@ -362,6 +362,70 @@ fn newtext_inter_styles_draw_their_own_faces() {
     }
 }
 
+/// An expression that doesn't compile (`f--2`: a typing animation's start frame went negative)
+/// was disabled without a word headless, leaving its property frozen at the keyframed value:
+/// `script` and `render` exited 0. Now both name comp, layer, property and expression text on
+/// stderr and exit 1 (`script` saves nothing, `render` writes nothing);
+/// `render --allow-expression-errors` renders anyway.
+#[test]
+fn expression_syntax_errors_fail_script_and_render_loudly() {
+    let jsx = tmp("broken-expr.jsx");
+    std::fs::write(
+        &jsx,
+        "var c = app.project.items.addComp('Typing', 64, 36, 1, 1, 30);\nvar t = c.layers.addText('hello');\nt.name = 'Line 1';\nt.property('Source Text').expression = 'var f = timeToFrames(time) - 2; f--2';\nt.property('Opacity').expression = 'value';\n'built'",
+    )
+    .unwrap();
+    let proj = tmp("broken-expr.ecproj");
+    let _ = std::fs::remove_file(&proj);
+    let p = proj.to_str().unwrap();
+    let out = bin().args(["script", jsx.to_str().unwrap(), "--empty", "--save-as", p]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    for part in ["expression syntax error", "comp 'Typing'", "('Line 1')", "Source Text", "f--2", "not saved"] {
+        assert!(err.contains(part), "{part:?} in {err}");
+    }
+    assert!(!err.contains("Opacity"), "a good expression isn't reported: {err}");
+    assert!(!proj.exists(), "a script that set a broken expression saved its project");
+    let (code, v) = run_json(&["script", jsx.to_str().unwrap(), "--empty"]);
+    assert_eq!(code, 1, "{v}");
+    let listed = &v["expressionErrors"]["errors"][0];
+    assert_eq!(listed["expression"], "var f = timeToFrames(time) - 2; f--2", "{v}");
+    assert_eq!(listed["syntax"], true, "{v}");
+
+    // A project that already holds one (saved by `run`, which doesn't check): render refuses it.
+    let v = ok_json(&[
+        "run",
+        "comp.new",
+        r#"{"name":"Typing","width":64,"height":36,"frameRate":30,"duration":0.1}"#,
+        "layer.newSolid",
+        r##"{"name":"Card","color":"#ff0000","width":64,"height":36}"##,
+        "--empty",
+        "--save-as",
+        p,
+    ]);
+    let layer = v["result"][1]["result"]["layer"].as_u64().unwrap();
+    let v =
+        ok_json(&["exec", "prop.setExpression", "--params", &format!(r#"{{"layer":{layer},"path":"transform/rotation","expression":"f--2"}}"#), p, "--save"]);
+    assert!(v["result"]["error"].is_string(), "{v}");
+    let frames_dir = tmp("broken-expr-frames");
+    let _ = std::fs::remove_dir_all(&frames_dir);
+    std::fs::create_dir_all(&frames_dir).unwrap();
+    let png = frames_dir.join("f_[###].png");
+    let pngs = || std::fs::read_dir(&frames_dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "png")).count();
+    let out = bin().args(["render", p, "--comp", "Typing", "--out", png.to_str().unwrap(), "--format", "png"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    for part in ["expression syntax error", "comp 'Typing'", "('Card')", "Rotation", "f--2", "--allow-expression-errors"] {
+        assert!(err.contains(part), "{part:?} in {err}");
+    }
+    assert_eq!(pngs(), 0, "rendered despite the error");
+    let out = bin().args(["render", p, "--comp", "Typing", "--out", png.to_str().unwrap(), "--format", "png", "--allow-expression-errors"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("expression syntax error") && err.contains("f--2"), "still named: {err}");
+    assert!(pngs() > 0, "--allow-expression-errors renders");
+}
+
 /// `script --save-as` saves only a script that ran cleanly: a syntax error or a thrown error leaves
 /// an existing project file untouched (it used to be replaced by the half-built or empty project).
 #[test]

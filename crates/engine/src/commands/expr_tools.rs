@@ -28,6 +28,8 @@ pub struct ExprError {
     pub message: String,
     /// The expression is disabled (it failed to compile).
     pub disabled: bool,
+    /// The expression's text.
+    pub expression: String,
 }
 
 impl ExprError {
@@ -74,7 +76,7 @@ pub fn errors_in(ctx: &EvalCtx, check: Option<fn(&str) -> std::result::Result<()
                 check.and_then(|check| check(&e.text).err())
             };
             if let Some(message) = msg {
-                out.push(error_of(ctx.comp_id, i, l, p, message, !e.enabled));
+                out.push(error_of(ctx.comp_id, i, l, p, message, !e.enabled, &e.text));
             }
         }
     }
@@ -119,7 +121,13 @@ pub(crate) fn new_errors(s: &Session, before: &effectcraft_project::Project) -> 
         };
         let name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
         for e in now.into_iter().filter(|e| !was.iter().any(|w| w.layer == e.layer && w.prop == e.prop && w.message == e.message)) {
-            found.push(json!({"comp": e.comp, "compName": name, "layer": e.layer, "layerName": e.layer_name, "path": e.path, "message": e.message}));
+            // A syntax error never runs (the property stays at its keyframed value): headless
+            // callers (`effectcraft-cli script`) fail on these rather than save a frozen property.
+            let syntax = s.expr_check.is_some_and(|check| check(&e.expression).is_err());
+            found.push(json!({
+                "comp": e.comp, "compName": name, "layer": e.layer, "layerIndex": e.layer_index, "layerName": e.layer_name,
+                "path": e.path, "name": e.name, "expression": e.expression, "message": e.message, "syntax": syntax,
+            }));
         }
     }
     if found.is_empty() {
@@ -130,7 +138,71 @@ pub(crate) fn new_errors(s: &Session, before: &effectcraft_project::Project) -> 
     Some(json!({"count": count, "errors": found}))
 }
 
-fn error_of(cid: ItemId, i: usize, l: &Layer, p: &Property, message: String, disabled: bool) -> ExprError {
+/// The most syntax errors [`syntax_errors`] lists.
+const SYNTAX_ERRORS_MAX: usize = 200;
+
+/// Expressions that don't compile in comps `roots` and every comp nested in them (precomp layers,
+/// at any depth), enabled or not: `[{comp, compName, layer, layerIndex, layerName, path, name,
+/// expression, message}]` (at most [`SYNTAX_ERRORS_MAX`]). Such an expression never runs, so its
+/// property silently stays at its keyframed value in every frame; a headless render
+/// (`effectcraft-cli render`) checks this first and fails loudly instead. Empty without an
+/// expression engine ([`Session::expr_check`]).
+pub fn syntax_errors(s: &Session, roots: &[ItemId]) -> Vec<Value> {
+    let Some(check) = s.expr_check else { return vec![] };
+    let mut seen: std::collections::BTreeSet<ItemId> = roots.iter().copied().collect();
+    let mut pending: Vec<ItemId> = seen.iter().copied().collect();
+    let mut out = vec![];
+    while let Some(cid) = pending.pop() {
+        let Some(comp) = s.project.comp(cid) else { continue };
+        let comp_name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
+        for (i, l) in comp.layers.iter().enumerate() {
+            if let effectcraft_project::LayerSource::Comp { item } = l.source
+                && seen.insert(item)
+            {
+                pending.push(item);
+            }
+            let mut props: Vec<(&Property, &Expression)> = vec![];
+            l.props.walk("", &mut |_, p| {
+                if let Some(e) = p.expr.as_ref().filter(|e| !e.text.trim().is_empty()) {
+                    props.push((p, e));
+                }
+            });
+            for (p, e) in props {
+                let Err(message) = check(&e.text) else { continue };
+                if out.len() >= SYNTAX_ERRORS_MAX {
+                    return out;
+                }
+                let e = error_of(cid, i, l, p, message, !e.enabled, &e.text);
+                out.push(json!({
+                    "comp": e.comp, "compName": comp_name, "layer": e.layer, "layerIndex": e.layer_index, "layerName": e.layer_name,
+                    "path": e.path, "name": e.name, "expression": e.expression, "message": e.message,
+                }));
+            }
+        }
+    }
+    out
+}
+
+/// One line naming an expression error of [`syntax_errors`] / [`new_errors`]: comp, layer,
+/// property and the expression's text.
+pub fn describe_json(e: &Value) -> String {
+    let text = e["expression"].as_str().unwrap_or("");
+    let mut text: String = text.chars().take(200).collect::<String>().replace('\n', "⏎");
+    if e["expression"].as_str().is_some_and(|t| t.chars().count() > 200) {
+        text.push('…');
+    }
+    format!(
+        "comp '{}', layer {} ('{}'), property '{}': {} — expression: {}",
+        e["compName"].as_str().unwrap_or("?"),
+        e["layerIndex"].as_u64().map_or_else(|| "?".to_string(), |i| i.to_string()),
+        e["layerName"].as_str().unwrap_or("?"),
+        e["name"].as_str().filter(|n| !n.is_empty()).or(e["path"].as_str()).unwrap_or("?"),
+        e["message"].as_str().unwrap_or("error"),
+        text
+    )
+}
+
+fn error_of(cid: ItemId, i: usize, l: &Layer, p: &Property, message: String, disabled: bool, text: &str) -> ExprError {
     ExprError {
         comp: cid.0,
         layer: l.id.0,
@@ -141,6 +213,7 @@ fn error_of(cid: ItemId, i: usize, l: &Layer, p: &Property, message: String, dis
         name: l.props.name_path_of(p.uid).unwrap_or_else(|| p.name.clone()),
         message,
         disabled,
+        expression: text.to_string(),
     }
 }
 

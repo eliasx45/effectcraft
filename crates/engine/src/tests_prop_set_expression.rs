@@ -54,3 +54,38 @@ fn prop_set_expression_errors_are_clear() {
     let e = s.execute_checked("prop.set", json!({"layer": l, "path": "transform/rotation"})).unwrap_err().to_string();
     assert!(e.contains("missing `value`"), "{e}");
 }
+
+/// An expression that doesn't compile (`f--2`, from a typing animation whose start frame went
+/// negative) is kept but disabled, and nothing said so headless: the property silently kept its
+/// keyframed value. `expr_tools::syntax_errors` finds it in the rendered comp and in its
+/// precomps (any depth, enabled or not), naming comp, layer, property and expression, for
+/// `effectcraft-cli render` / `script` to fail on.
+#[test]
+fn syntax_errors_name_the_comp_layer_property_and_expression_in_nested_comps() {
+    use crate::commands::expr_tools::{describe_json, syntax_errors};
+    let (mut s, l) = comp();
+    s.expr_check = Some(effectcraft_expr::check_syntax);
+    let main = s.active_comp_id().unwrap();
+    assert!(syntax_errors(&s, &[main]).is_empty());
+    s.execute_checked("prop.set", json!({"layer": l, "path": "transform/rotation", "expression": "time * 90"})).unwrap();
+    let r = s.execute_checked("prop.setExpression", json!({"layer": l, "path": "transform/opacity", "expression": "var f = 3; f--2"})).unwrap();
+    assert!(r["error"].is_string(), "a syntax error disables the expression: {r}");
+    // Precompose the solid twice: the broken expression ends up two comps down.
+    let inner = s.execute("layer.precompose", json!({"layers": [l], "name": "Inner", "mode": "move"})).unwrap();
+    let inner_layer = inner["layer"].as_u64().unwrap();
+    s.execute("layer.precompose", json!({"layers": [inner_layer], "name": "Outer", "mode": "move"})).unwrap();
+    let errors = syntax_errors(&s, &[main]);
+    assert_eq!(errors.len(), 1, "only the broken one: {errors:?}");
+    let e = &errors[0];
+    assert_eq!(e["compName"], "Inner", "{e}");
+    assert_eq!(e["layerName"], "S", "{e}");
+    assert_eq!(e["path"], "transform/opacity", "{e}");
+    assert_eq!(e["expression"], "var f = 3; f--2", "{e}");
+    let line = describe_json(e);
+    for part in ["comp 'Inner'", "layer 1 ('S')", "Opacity", "f--2"] {
+        assert!(line.contains(part), "{part} in {line}");
+    }
+    // Comps the render doesn't reach aren't checked.
+    let other = s.execute("comp.new", json!({"name": "Unused", "width": 8, "height": 8, "frameRate": 30, "duration": 1})).unwrap()["comp"].as_u64().unwrap();
+    assert!(syntax_errors(&s, &[effectcraft_project::ItemId(other)]).is_empty());
+}
